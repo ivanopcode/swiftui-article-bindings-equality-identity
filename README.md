@@ -10,11 +10,292 @@ SwiftUI's declarative paradigm fundamentally transforms how developers reason ab
 
 Understanding the mechanics underlying this process is essential for building performant applications. Three interconnected concepts govern SwiftUI's invalidation behavior: **bindings**, **view equality**, and **view identity**. Each provides distinct mechanisms for communicating with the framework's rendering pipeline, and each carries subtle implications that can dramatically affect application performance.
 
+SwiftUI's invalidation process follows a specific evaluation order. When a parent view's body executes, the framework first establishes **identity**—determining whether each child view represents the same logical entity as before or a new one. For views with stable identity, the framework then checks **equality**—comparing the new view instance against its predecessor to determine whether body recomputation is necessary. Finally, the properties passed to child views—including **bindings**—participate in this equality comparison. We examine these concepts in this foundational order, building from the most fundamental mechanism to the most frequently encountered.
+
 This treatment examines these concepts in depth, exploring both their theoretical foundations and practical applications. We shall see that seemingly equivalent code constructs can produce vastly different runtime characteristics, and that the framework's internal comparison strategies—while undocumented—follow discoverable patterns that informed developers can leverage.
 
 ---
 
-## Part I: The Binding Abstraction
+## Part I: View Identity and the .id() Modifier
+
+### Understanding View Identity
+
+SwiftUI maintains an internal representation of the view hierarchy known as the attribute graph. Each view in this graph possesses an identity—a mechanism by which the framework tracks the view across successive body evaluations. This identity governs animations, state preservation, and transition behavior.
+
+Identity determination precedes all other comparison logic. A view whose identity has changed is not compared for equality—it is treated as entirely new, with fresh state and potential transitions.
+
+The `.id(_:)` modifier provides explicit control over the *Structural Identity* of a view:
+
+```swift
+Text("Content").id(someHashableValue)
+```
+
+When the value passed to `.id()` changes, SwiftUI treats the view as an entirely new entity. The previous view is removed (potentially triggering exit transitions), and a new view is inserted (potentially triggering entry transitions). All state associated with the previous view is discarded.
+
+The official documentation describes the modifier as generating "a uniquely identified view that can be inserted or removed." This description, while accurate, understates the practical implications. The `.id()` modifier does not enable arbitrary view manipulation; rather, it provides a mechanism to signal that a view should be considered *different* from its predecessor.
+
+The key insight is this: while we cannot use `.id()` to determine if a view continues to be the same view as before, we can use it for the opposite—to tell SwiftUI that a view is **no longer** the same view it was.
+
+### State Reset Through Identity Change
+
+A common application of `.id()` involves resetting view state. Consider a user profile editor with multiple input fields:
+
+```swift
+struct ProfileEditorContainer: View {
+    @State private var editorGeneration = 0
+
+    var body: some View {
+        VStack {
+            ProfileFormFields().id(editorGeneration)
+
+            Button("Discard Changes") {
+                editorGeneration += 1
+            }
+        }
+    }
+}
+
+struct ProfileFormFields: View {
+    @State private var displayName = ""
+    @State private var biography = ""
+    @State private var location = ""
+    @State private var website = ""
+
+    var body: some View {
+        Form {
+            TextField("Display Name", text: $displayName)
+            TextField("Biography", text: $biography)
+            TextField("Location", text: $location)
+            TextField("Website", text: $website)
+        }
+    }
+}
+```
+
+When the user taps "Discard Changes," `editorGeneration` increments. This identity change causes SwiftUI to discard the existing `ProfileFormFields` instance and create a new one. Because the new instance initializes its `@State` properties to their default values, the form appears reset.
+
+Technically, no state reset occurs—the framework simply replaces one view with another. This distinction becomes apparent when examining transition behavior.
+
+### Triggering Transitions
+
+Identity changes can trigger view transitions, providing a mechanism for animating between conceptually different views:
+
+```swift
+struct AnimatedBadgeView: View {
+    @State private var badgeGeneration = 0
+
+    var body: some View {
+        VStack(spacing: 24) {
+            RandomColorBadge()
+                .transition(.scale.combined(with: .opacity))
+                .id(badgeGeneration)
+
+            Text("Generation: \(badgeGeneration)")
+                .font(.caption)
+
+            Button("Regenerate Badge") {
+                withAnimation(.spring(duration: 0.5)) {
+                    badgeGeneration += 1
+                }
+            }
+        }
+    }
+}
+
+struct RandomColorBadge: View {
+    private let badgeColor: Color = [
+        .red, .orange, .yellow, .green, .blue, .purple, .pink
+    ].randomElement()!
+
+    var body: some View {
+        Circle()
+            .fill(badgeColor)
+            .frame(width: 120, height: 120)
+            .shadow(radius: 8)
+    }
+}
+```
+
+Each tap triggers an animated transition: the existing badge scales down and fades out while a new badge (with a randomly selected color) scales up and fades in. The identity change transforms what would otherwise be a simple property update into a complete view replacement with accompanying transitions.
+
+### Collection Performance Optimization
+
+*Note: The following optimization represents an emergent application of the identity mechanism rather than its fundamental purpose. While `.id()` was designed primarily for state management and transition control, its ability to bypass diffing algorithms provides a useful—if somewhat incidental—performance tool.*
+
+A particularly impactful application of `.id()` addresses performance degradation in large collections. When the backing array of a `List` undergoes modification, SwiftUI attempts to diff the before and after states, identifying which rows moved, were inserted, or were deleted. This diffing enables smooth animated transitions but imposes computational overhead that scales poorly with collection size.
+
+Consider a list displaying 500 randomly generated identifiers:
+
+```swift
+struct LargeDatasetView_Standard: View {
+    @State private var records = (0..<500).map { _ in UUID().uuidString }
+
+    var body: some View {
+        VStack {
+            List(records, id: \.self) { record in
+                Text(record)
+                    .font(.system(.body, design: .monospaced))
+            }
+
+            Button("Randomize Order") {
+                records.shuffle()
+            }
+        }
+    }
+}
+```
+
+Shuffling this list produces a noticeable delay as the framework computes row movements and animates transitions.
+
+Applying `.id()` to the list circumvents this overhead:
+
+```swift
+struct LargeDatasetView_Optimized: View {
+    @State private var listGeneration = 0
+    @State private var records = (0..<500).map { _ in UUID().uuidString }
+
+    var body: some View {
+        VStack {
+            List(records, id: \.self) { record in
+                Text(record)
+                    .font(.system(.body, design: .monospaced))
+            }
+            .id(listGeneration)
+
+            Button("Randomize Order") {
+                records.shuffle()
+                listGeneration += 1
+            }
+        }
+    }
+}
+```
+
+By incrementing `listGeneration` alongside the shuffle operation, we instruct SwiftUI to discard the existing list entirely and construct a new one. No diffing occurs—the framework simply removes the old list and inserts a new one with the shuffled data.
+
+This optimization entails trade-offs:
+
+- **No row animations.** Individual row movements are not animated; the list content changes instantaneously.
+- **Scroll position reset.** The list resets to its initial scroll position, as the new list has no memory of the previous scroll state.
+
+These limitations reflect the fundamental nature of the operation: the list is not being updated but replaced. For scenarios where these trade-offs are acceptable—bulk data updates, complete list reloads, or contexts where animation would be distracting—the `.id()` approach provides substantial performance benefits. In a way, it parallels the behavior of `UITableView.reloadData()` from UIKit.
+
+Once identity is established as stable, SwiftUI proceeds to the second phase of its evaluation: determining whether the view's properties have changed in ways that necessitate body recomputation. This equality comparison forms the subject of our next examination.
+
+---
+
+## Part II: View Equality and Body Computation
+
+### The View Comparison Strategy
+
+For views whose identity remains stable across body evaluations, SwiftUI's efficiency derives substantially from its ability to avoid unnecessary body computations through equality comparison. When a parent view's body executes, the framework constructs new instances of child views. Before invoking the child's body property, SwiftUI compares the newly constructed child against its previous incarnation. If the comparison determines equivalence, the child's body is not recomputed.
+
+The comparison strategy follows a specific hierarchy:
+
+1. **POD (Plain Old Data) Comparison:** If a View struct contains only simple types (`Int`, `Bool`, `String`), SwiftUI performs a direct memory comparison via reflection.
+2. **Equatable Conformance:** If a View conforms to `Equatable`, SwiftUI *may* use the custom `==` implementation.
+3. **Fallback:** If the view contains complex types (closures, non-equatable classes) and is not explicitly handled, SwiftUI assumes the view has changed.
+
+For types conforming to `Equatable`, the framework may—under certain conditions—employ the type's `==` implementation. Understanding these conditions is essential for leveraging custom equality logic effectively.
+
+### The Plain Old Data Exception
+
+A subtle complication arises with "plain old data" views—structures containing only simple, directly comparable fields. **SwiftUI often ignores custom `Equatable` implementations for POD views**, preferring its own reflection-based comparison for speed.
+
+Consider a view that displays a temperature range category based on a numeric value:
+
+```swift
+struct TemperatureRangeIndicator: View, Equatable {
+    let temperatureCelsius: Double
+
+    private var rangeCategory: String {
+        switch temperatureCelsius {
+        case ..<0: return "Freezing"
+        case 0..<15: return "Cold"
+        case 15..<25: return "Moderate"
+        default: return "Hot"
+        }
+    }
+
+    private var indicatorColor: Color {
+        switch temperatureCelsius {
+        case ..<0: return .blue
+        case 0..<15: return .cyan
+        case 15..<25: return .green
+        default: return .orange
+        }
+    }
+
+    var body: some View {
+        Text(rangeCategory)
+            .font(.headline)
+            .padding()
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(indicatorColor)
+            )
+    }
+
+    static func == (lhs: TemperatureRangeIndicator, rhs: TemperatureRangeIndicator) -> Bool {
+        lhs.rangeCategory == rhs.rangeCategory
+    }
+}
+```
+
+The view's visual output depends only on which temperature range category applies—the specific numeric value is irrelevant beyond this classification. If the parent view changes the temperature from 18°C to 22°C, both values fall within the "Moderate" range, and the view's body need not be recomputed.
+
+However, because `TemperatureRangeIndicator` consists only of a `Double` (a POD type), SwiftUI ignores the custom `==` function and performs direct field comparison instead. Since `18.0 != 22.0`, the body recomputes despite identical visual output.
+
+This behavior stems from SwiftUI's optimization for POD views. The framework reasons that direct field comparison is faster than invoking a potentially arbitrary equality function. The presence of non-POD types (such as `@State`, which has reference semantics) forces the framework to fall back to the `Equatable` implementation.
+
+This behavior can be confirmed through Swift's internal `_isPOD()` function, which returns `true` for types composed entirely of trivially comparable fields.
+
+### Enforcing Custom Equality with EquatableView
+
+To guarantee that SwiftUI respects a custom equality implementation regardless of the view's internal structure, wrap the view in `EquatableView`:
+
+```swift
+struct WeatherDashboardView: View {
+    @State private var currentTemperature: Double = 18.0
+
+    var body: some View {
+        VStack {
+            EquatableView(content: TemperatureRangeIndicator(temperatureCelsius: currentTemperature))
+
+            Slider(value: $currentTemperature, in: -20...45)
+
+            Text(String(format: "%.1f°C", currentTemperature))
+        }
+        .padding()
+    }
+}
+```
+
+Equivalently, apply the `.equatable()` modifier, which serves as syntactic sugar for `EquatableView`:
+
+```swift
+TemperatureRangeIndicator(temperatureCelsius: currentTemperature).equatable()
+```
+
+These constructs explicitly instruct SwiftUI to employ the embedded view's `Equatable` conformance for comparison purposes, overriding any POD optimizations.
+
+### Practical Guidelines for View Equality
+
+Given the conditional nature of SwiftUI's equality checking, a conservative approach proves advisable:
+
+1. **Always use `.equatable()`** when providing custom equality implementations. This ensures consistent behavior regardless of the view's property types.
+
+2. **Synthesized conformance does not override custom implementations.** If you provide a custom `==` function, that implementation will be used (when SwiftUI consults `Equatable` at all).
+
+3. **Intent clarity matters.** The `.equatable()` modifier signals to future maintainers that the view employs custom comparison logic, improving code comprehensibility.
+
+4. **Performance considerations cut both ways.** Custom equality checks introduce function call overhead. For simple views with trivially comparable properties, the framework's direct comparison may outperform a custom implementation.
+
+View equality comparison examines all stored properties of a view struct. Among these properties, bindings warrant particular attention—their construction mechanism determines whether SwiftUI can effectively compare them, with significant performance implications.
+
+---
+
+## Part III: The Binding Abstraction
 
 ### Bindings and the Property Wrapper System
 
@@ -23,7 +304,7 @@ SwiftUI's `Binding<Value>` type serves as the fundamental mechanism for establis
 ```swift
 struct FeatureToggleView: View {
     @State var isEnabled: Bool = false
-    
+
     var body: some View {
         Toggle("Enable Feature", isOn: $isEnabled)
     }
@@ -36,13 +317,15 @@ The expression `$isEnabled` invokes the `projectedValue` property of the `@State
 
 While the projected value syntax produces bindings efficiently, SwiftUI also exposes a manual constructor: `Binding(get:set:)`. This initializer accepts two closures: one for retrieving the current value, another for updating it.
 
-At first glance, this appears equivalent to the projected value approach. The critical distinction, however, lies in how SwiftUI's comparison machinery handles each form. Consider the following view hierarchy:
+At first glance, this appears equivalent to the projected value approach. The critical distinction, however, lies in how SwiftUI's comparison machinery handles each form. As we have seen, SwiftUI compares view instances field-by-field to determine equality. `Binding<Value>` participates in this comparison, but its construction mechanism determines whether that comparison can succeed.
+
+Consider the following view hierarchy:
 
 ```swift
 struct PreferencesContainerView: View {
     @State var notificationsEnabled = false
     @State var darkModeEnabled = false
-    
+
     var body: some View {
         VStack {
             Toggle("Notifications", isOn: $notificationsEnabled)
@@ -53,7 +336,7 @@ struct PreferencesContainerView: View {
 
 struct AppearanceToggleView: View {
     @Binding var isDarkMode: Bool
-    
+
     var body: some View {
         Toggle("Dark Mode", isOn: $isDarkMode)
     }
@@ -97,7 +380,7 @@ struct PendingAction {
 struct ActionConfirmationView_ExplicitState: View {
     @State private var pendingAction: PendingAction?
     @State private var isConfirmationPresented: Bool = false
-    
+
     var body: some View {
         VStack {
             Button("Delete Item") {
@@ -128,7 +411,7 @@ This approach requires manual coordination between the model object and the bool
 ```swift
 struct ActionConfirmationView_SynthesizedBinding: View {
     @State private var pendingAction: PendingAction?
-    
+
     var body: some View {
         VStack {
             Button("Delete Item") {
@@ -173,7 +456,7 @@ final class ActionConfirmationViewModel {
 
 struct ActionConfirmationView_ViewModel: View {
     @State var viewModel = ActionConfirmationViewModel()
-    
+
     var body: some View {
         VStack {
             Button("Delete Item") {
@@ -211,7 +494,7 @@ Beyond binding construction, SwiftUI provides additional mechanisms for controll
 
 ---
 
-## Part II: Preserving Efficiency Through Subscript-Based Bindings
+## Part IV: Preserving Efficiency Through Subscript-Based Bindings
 
 ### The Subscript Key Path Mechanism
 
@@ -224,7 +507,7 @@ enum DocumentFilter: String, CaseIterable {
 
 struct FilterSelectionView_ClosureBased: View {
     @State var activeFilters: Set<DocumentFilter> = [.recent, .favorites]
-    
+
     var body: some View {
         VStack {
             Toggle(
@@ -240,7 +523,7 @@ struct FilterSelectionView_ClosureBased: View {
                     }
                 )
             )
-            
+
             Toggle(
                 "Show Favorites",
                 isOn: Binding(
@@ -283,7 +566,7 @@ The view simplifies dramatically:
 ```swift
 struct FilterSelectionView_KeyPathBased: View {
     @State var activeFilters: Set<DocumentFilter> = [.recent, .favorites]
-    
+
     var body: some View {
         VStack {
             Toggle("Show Recent", isOn: $activeFilters[isMember: .recent])
@@ -313,28 +596,28 @@ For scenarios requiring reusable, composable binding transformations, a namespac
 @dynamicMemberLookup
 public struct BindingTransform<Value> {
     public var wrappedValue: Value
-    
+
     @inlinable
     public init(_ value: Value) {
         self.wrappedValue = value
     }
-    
+
     @inlinable
     public subscript() -> Value {
         get { wrappedValue }
         set { wrappedValue = newValue }
     }
-    
+
     @inlinable
     public subscript<T>(dynamicMember keyPath: WritableKeyPath<Value, T>) -> BindingTransform<T> {
         get { .init(wrappedValue[keyPath: keyPath]) }
         set { wrappedValue[keyPath: keyPath] = newValue.wrappedValue }
     }
-    
+
     @inlinable
     public var asOptional: BindingTransform<Value?> {
         get { .init(wrappedValue) }
-        set { 
+        set {
             if let unwrapped = newValue.wrappedValue {
                 wrappedValue = unwrapped
             }
@@ -366,7 +649,7 @@ extension BindingTransform where Value: BinaryFloatingPoint {
         get { .init(Target(wrappedValue)) }
         set { wrappedValue = Value(newValue.wrappedValue) }
     }
-    
+
     @inlinable
     public subscript(
         normalizedIn range: ClosedRange<Value>
@@ -389,7 +672,7 @@ This pattern enables expressive, chainable binding transformations while preserv
 struct CameraSettingsView: View {
     @Binding var shutterSpeed: TimeInterval
     @Binding var sensorSensitivity: Float
-    
+
     var body: some View {
         VStack {
             ContinuousSlider(
@@ -407,300 +690,19 @@ The terminal `[]` subscript unwraps the final `Binding<BindingTransform<T>>` to 
 
 The purpose of this component is to preserve hashability of mappings so that SwiftUI's diffing system can detect derived changes. You can define subscripts and properties for mappings on your types directly, but doing so leads to namespace pollution. For generic reusable transformations, this namespace utility keeps your types cleaner while maintaining the performance characteristics of key path-based bindings.
 
-While binding construction governs how data flows into views, the views themselves can participate in equality checking. The next section examines how SwiftUI compares view instances and how custom equality implementations can prevent unnecessary body recomputation.
-
----
-
-## Part III: View Equality and Body Computation
-
-### The View Comparison Strategy
-
-SwiftUI's efficiency derives substantially from its ability to avoid unnecessary body computations. When a parent view's body executes, the framework constructs new instances of child views. Before invoking the child's body property, SwiftUI compares the newly constructed child against its previous incarnation. If the comparison determines equivalence, the child's body is not recomputed.
-
-The comparison strategy follows a specific hierarchy:
-
-1. **POD (Plain Old Data) Comparison:** If a View struct contains only simple types (`Int`, `Bool`, `String`), SwiftUI performs a direct memory comparison via reflection.
-2. **Equatable Conformance:** If a View conforms to `Equatable`, SwiftUI *may* use the custom `==` implementation.
-3. **Fallback:** If the view contains complex types (closures, non-equatable classes) and is not explicitly handled, SwiftUI assumes the view has changed.
-
-For types conforming to `Equatable`, the framework may—under certain conditions—employ the type's `==` implementation. Understanding these conditions is essential for leveraging custom equality logic effectively.
-
-### The Plain Old Data Exception
-
-A subtle complication arises with "plain old data" views—structures containing only simple, directly comparable fields. **SwiftUI often ignores custom `Equatable` implementations for POD views**, preferring its own reflection-based comparison for speed.
-
-Consider a view that displays a temperature range category based on a numeric value:
-
-```swift
-struct TemperatureRangeIndicator: View, Equatable {
-    let temperatureCelsius: Double
-    
-    private var rangeCategory: String {
-        switch temperatureCelsius {
-        case ..<0: return "Freezing"
-        case 0..<15: return "Cold"
-        case 15..<25: return "Moderate"
-        default: return "Hot"
-        }
-    }
-    
-    private var indicatorColor: Color {
-        switch temperatureCelsius {
-        case ..<0: return .blue
-        case 0..<15: return .cyan
-        case 15..<25: return .green
-        default: return .orange
-        }
-    }
-    
-    var body: some View {
-        Text(rangeCategory)
-            .font(.headline)
-            .padding()
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(indicatorColor)
-            )
-    }
-    
-    static func == (lhs: TemperatureRangeIndicator, rhs: TemperatureRangeIndicator) -> Bool {
-        lhs.rangeCategory == rhs.rangeCategory
-    }
-}
-```
-
-The view's visual output depends only on which temperature range category applies—the specific numeric value is irrelevant beyond this classification. If the parent view changes the temperature from 18°C to 22°C, both values fall within the "Moderate" range, and the view's body need not be recomputed.
-
-However, because `TemperatureRangeIndicator` consists only of a `Double` (a POD type), SwiftUI ignores the custom `==` function and performs direct field comparison instead. Since `18.0 != 22.0`, the body recomputes despite identical visual output.
-
-This behavior stems from SwiftUI's optimization for POD views. The framework reasons that direct field comparison is faster than invoking a potentially arbitrary equality function. The presence of non-POD types (such as `@State`, which has reference semantics) forces the framework to fall back to the `Equatable` implementation.
-
-This behavior can be confirmed through Swift's internal `_isPOD()` function, which returns `true` for types composed entirely of trivially comparable fields.
-
-### Enforcing Custom Equality with EquatableView
-
-To guarantee that SwiftUI respects a custom equality implementation regardless of the view's internal structure, wrap the view in `EquatableView`:
-
-```swift
-struct WeatherDashboardView: View {
-    @State private var currentTemperature: Double = 18.0
-    
-    var body: some View {
-        VStack {
-            EquatableView(content: TemperatureRangeIndicator(temperatureCelsius: currentTemperature))
-            
-            Slider(value: $currentTemperature, in: -20...45)
-            
-            Text(String(format: "%.1f°C", currentTemperature))
-        }
-        .padding()
-    }
-}
-```
-
-Equivalently, apply the `.equatable()` modifier, which serves as syntactic sugar for `EquatableView`:
-
-```swift
-TemperatureRangeIndicator(temperatureCelsius: currentTemperature).equatable()
-```
-
-These constructs explicitly instruct SwiftUI to employ the embedded view's `Equatable` conformance for comparison purposes, overriding any POD optimizations.
-
-### Practical Guidelines for View Equality
-
-Given the conditional nature of SwiftUI's equality checking, a conservative approach proves advisable:
-
-1. **Always use `.equatable()`** when providing custom equality implementations. This ensures consistent behavior regardless of the view's property types.
-
-2. **Synthesized conformance does not override custom implementations.** If you provide a custom `==` function, that implementation will be used (when SwiftUI consults `Equatable` at all).
-
-3. **Intent clarity matters.** The `.equatable()` modifier signals to future maintainers that the view employs custom comparison logic, improving code comprehensibility.
-
-4. **Performance considerations cut both ways.** Custom equality checks introduce function call overhead. For simple views with trivially comparable properties, the framework's direct comparison may outperform a custom implementation.
-
-Where equality determines whether a view has *changed*, identity determines whether a view is *the same entity* across time. The next section explores the `.id()` modifier and how explicit identity management enables state reset, transition triggering, and collection optimization.
-
----
-
-## Part IV: View Identity and the .id() Modifier
-
-### Understanding View Identity
-
-SwiftUI maintains an internal representation of the view hierarchy known as the attribute graph. Each view in this graph possesses an identity—a mechanism by which the framework tracks the view across successive body evaluations. This identity governs animations, state preservation, and transition behavior.
-
-The `.id(_:)` modifier provides explicit control over the *Structural Identity* of a view:
-
-```swift
-Text("Content").id(someHashableValue)
-```
-
-When the value passed to `.id()` changes, SwiftUI treats the view as an entirely new entity. The previous view is removed (potentially triggering exit transitions), and a new view is inserted (potentially triggering entry transitions). All state associated with the previous view is discarded.
-
-The official documentation describes the modifier as generating "a uniquely identified view that can be inserted or removed." This description, while accurate, understates the practical implications. The `.id()` modifier does not enable arbitrary view manipulation; rather, it provides a mechanism to signal that a view should be considered *different* from its predecessor.
-
-The key insight is this: while we cannot use `.id()` to determine if a view continues to be the same view as before, we can use it for the opposite—to tell SwiftUI that a view is **no longer** the same view it was.
-
-### State Reset Through Identity Change
-
-A common application of `.id()` involves resetting view state. Consider a user profile editor with multiple input fields:
-
-```swift
-struct ProfileEditorContainer: View {
-    @State private var editorGeneration = 0
-    
-    var body: some View {
-        VStack {
-            ProfileFormFields().id(editorGeneration)
-            
-            Button("Discard Changes") {
-                editorGeneration += 1
-            }
-        }
-    }
-}
-
-struct ProfileFormFields: View {
-    @State private var displayName = ""
-    @State private var biography = ""
-    @State private var location = ""
-    @State private var website = ""
-    
-    var body: some View {
-        Form {
-            TextField("Display Name", text: $displayName)
-            TextField("Biography", text: $biography)
-            TextField("Location", text: $location)
-            TextField("Website", text: $website)
-        }
-    }
-}
-```
-
-When the user taps "Discard Changes," `editorGeneration` increments. This identity change causes SwiftUI to discard the existing `ProfileFormFields` instance and create a new one. Because the new instance initializes its `@State` properties to their default values, the form appears reset.
-
-Technically, no state reset occurs—the framework simply replaces one view with another. This distinction becomes apparent when examining transition behavior.
-
-### Triggering Transitions
-
-Identity changes can trigger view transitions, providing a mechanism for animating between conceptually different views:
-
-```swift
-struct AnimatedBadgeView: View {
-    @State private var badgeGeneration = 0
-    
-    var body: some View {
-        VStack(spacing: 24) {
-            RandomColorBadge()
-                .transition(.scale.combined(with: .opacity))
-                .id(badgeGeneration)
-            
-            Text("Generation: \(badgeGeneration)")
-                .font(.caption)
-            
-            Button("Regenerate Badge") {
-                withAnimation(.spring(duration: 0.5)) {
-                    badgeGeneration += 1
-                }
-            }
-        }
-    }
-}
-
-struct RandomColorBadge: View {
-    private let badgeColor: Color = [
-        .red, .orange, .yellow, .green, .blue, .purple, .pink
-    ].randomElement()!
-    
-    var body: some View {
-        Circle()
-            .fill(badgeColor)
-            .frame(width: 120, height: 120)
-            .shadow(radius: 8)
-    }
-}
-```
-
-Each tap triggers an animated transition: the existing badge scales down and fades out while a new badge (with a randomly selected color) scales up and fades in. The identity change transforms what would otherwise be a simple property update into a complete view replacement with accompanying transitions.
-
-### Collection Performance Optimization
-
-*Note: The following optimization represents an emergent application of the identity mechanism rather than its fundamental purpose. While `.id()` was designed primarily for state management and transition control, its ability to bypass diffing algorithms provides a useful—if somewhat incidental—performance tool.*
-
-A particularly impactful application of `.id()` addresses performance degradation in large collections. When the backing array of a `List` undergoes modification, SwiftUI attempts to diff the before and after states, identifying which rows moved, were inserted, or were deleted. This diffing enables smooth animated transitions but imposes computational overhead that scales poorly with collection size.
-
-Consider a list displaying 500 randomly generated identifiers:
-
-```swift
-struct LargeDatasetView_Standard: View {
-    @State private var records = (0..<500).map { _ in UUID().uuidString }
-    
-    var body: some View {
-        VStack {
-            List(records, id: \.self) { record in
-                Text(record)
-                    .font(.system(.body, design: .monospaced))
-            }
-            
-            Button("Randomize Order") {
-                records.shuffle()
-            }
-        }
-    }
-}
-```
-
-Shuffling this list produces a noticeable delay as the framework computes row movements and animates transitions.
-
-Applying `.id()` to the list circumvents this overhead:
-
-```swift
-struct LargeDatasetView_Optimized: View {
-    @State private var listGeneration = 0
-    @State private var records = (0..<500).map { _ in UUID().uuidString }
-    
-    var body: some View {
-        VStack {
-            List(records, id: \.self) { record in
-                Text(record)
-                    .font(.system(.body, design: .monospaced))
-            }
-            .id(listGeneration)
-            
-            Button("Randomize Order") {
-                records.shuffle()
-                listGeneration += 1
-            }
-        }
-    }
-}
-```
-
-By incrementing `listGeneration` alongside the shuffle operation, we instruct SwiftUI to discard the existing list entirely and construct a new one. No diffing occurs—the framework simply removes the old list and inserts a new one with the shuffled data.
-
-This optimization entails trade-offs:
-
-- **No row animations.** Individual row movements are not animated; the list content changes instantaneously.
-- **Scroll position reset.** The list resets to its initial scroll position, as the new list has no memory of the previous scroll state.
-
-These limitations reflect the fundamental nature of the operation: the list is not being updated but replaced. For scenarios where these trade-offs are acceptable—bulk data updates, complete list reloads, or contexts where animation would be distracting—the `.id()` approach provides substantial performance benefits. In a way, it parallels the behavior of `UITableView.reloadData()` from UIKit.
-
 ---
 
 ## Conclusion
 
-Mastery of SwiftUI requires looking beyond the declarative syntax to understand the imperative machinery underneath. The concepts examined in this treatment—binding construction mechanisms, view equality semantics, and identity management—represent three facets of SwiftUI's invalidation system. Each provides distinct leverage points for controlling when views recompute their bodies:
-
-- **Bindings** communicate data flow direction and, depending on their construction, either enable or preclude efficient comparison.
-- **View equality** determines whether the framework considers two view instances semantically equivalent.
-- **View identity** controls whether the framework considers a view to be the same entity across time.
+Mastery of SwiftUI requires looking beyond the declarative syntax to understand the imperative machinery underneath. The concepts examined in this treatment—identity management, view equality semantics, and binding construction mechanisms—represent SwiftUI's invalidation system in its evaluation order. Identity governs whether a view persists or is replaced; equality determines whether a persistent view's body recomputes; bindings, as view properties, participate in equality comparison with varying degrees of effectiveness depending on their construction.
 
 Three principles emerge from this analysis:
 
-1. **Prefer KeyPath Bindings.** Avoid `Binding(get:set:)` in production code. Use subscripts or the `BindingTransform` pattern to transform data while maintaining `Hashable` stability for the diffing engine.
+1. **Manage Identity Strategically.** Use `.id()` to reset state or bypass expensive diffing algorithms when transitions are unnecessary.
 
 2. **Enforce Equality.** For views where data changes more frequently than visuals, implement `Equatable` and *enforce* it with `.equatable()` to bypass POD optimizations.
 
-3. **Manage Identity Strategically.** Use `.id()` to reset state or bypass expensive diffing algorithms when transitions are unnecessary.
+3. **Prefer KeyPath Bindings.** Avoid `Binding(get:set:)` in production code. Use subscripts or the `BindingTransform` pattern to transform data while maintaining `Hashable` stability for the diffing engine.
 
 As SwiftUI continues to evolve, the underlying principles governing invalidation behavior are likely to remain stable. Views will continue to have identity; bindings will continue to require comparison; equality will continue to govern body recomputation. The specific implementations may change, but the conceptual framework endures.
 
@@ -715,7 +717,7 @@ As SwiftUI continues to evolve, the underlying principles governing invalidation
 5.  **Fckn Coding.** "SwiftUI Bindings & SE-0479." *Telegram Channel & Blog*.
 6.  **Swift Evolution.** "SE-0479: Method and Initializer Key Paths."
 7.  **SwiftUI engineering insights** shared via social media regarding view comparison behavior and the attribute graph.
-  
+
 ---
 
 ## Appendix A: Complete BindingTransform Implementation
@@ -731,21 +733,21 @@ import SwiftUI
 /// for SwiftUI bindings while preserving hashability for efficient diffing.
 @dynamicMemberLookup
 public struct BindingTransform<Value> {
-    
+
     public var wrappedValue: Value
-    
+
     @inlinable
     public init(_ value: Value) {
         self.wrappedValue = value
     }
-    
+
     /// Unwraps the transform to produce a raw value binding.
     @inlinable
     public subscript() -> Value {
         get { wrappedValue }
         set { wrappedValue = newValue }
     }
-    
+
     /// Enables key path access to nested properties.
     @inlinable
     public subscript<T>(
@@ -754,7 +756,7 @@ public struct BindingTransform<Value> {
         get { .init(wrappedValue[keyPath: keyPath]) }
         set { wrappedValue[keyPath: keyPath] = newValue.wrappedValue }
     }
-    
+
     /// Wraps the current value in an Optional.
     @inlinable
     public var asOptional: BindingTransform<Value?> {
@@ -770,7 +772,7 @@ public struct BindingTransform<Value> {
 // MARK: - Entry Point
 
 extension Hashable {
-    
+
     /// Provides access to the binding transformation system.
     @inlinable
     public var bindingTransform: BindingTransform<Self> {
@@ -782,7 +784,7 @@ extension Hashable {
 // MARK: - Numeric Transformations
 
 extension BindingTransform where Value: BinaryFloatingPoint {
-    
+
     /// Converts between binary floating-point types.
     @inlinable
     public subscript<Target: BinaryFloatingPoint>(
@@ -791,7 +793,7 @@ extension BindingTransform where Value: BinaryFloatingPoint {
         get { .init(Target(wrappedValue)) }
         set { wrappedValue = Value(newValue.wrappedValue) }
     }
-    
+
     /// Normalizes a value from the given range to 0...1.
     @inlinable
     public subscript(
@@ -809,7 +811,7 @@ extension BindingTransform where Value: BinaryFloatingPoint {
             wrappedValue = denormalized
         }
     }
-    
+
     /// Clamps the value to the specified range.
     @inlinable
     public subscript(
@@ -823,7 +825,7 @@ extension BindingTransform where Value: BinaryFloatingPoint {
 // MARK: - Integer Transformations
 
 extension BindingTransform where Value: BinaryInteger {
-    
+
     /// Converts between integer and floating-point types.
     @inlinable
     public subscript<Target: BinaryFloatingPoint>(
@@ -843,7 +845,7 @@ The following extension enables direct binding creation for set membership opera
 import SwiftUI
 
 extension Set {
-    
+
     /// Provides a Boolean binding for element membership.
     ///
     /// Usage:
@@ -865,7 +867,275 @@ extension Set {
 
 ## Appendix C: Complete Compilable Examples
 
-### Example 1: Binding Comparison Demonstration
+### Example 1: Identity-Based State Reset
+
+```swift
+import SwiftUI
+
+struct SurveyFormContainer: View {
+    @State private var formGeneration = 0
+
+    var body: some View {
+        NavigationStack {
+            VStack {
+                SurveyFormFields()
+                    .id(formGeneration)
+
+                HStack(spacing: 16) {
+                    Button("Clear Form") {
+                        formGeneration += 1
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button("Submit") {
+                        // Handle submission
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding()
+            }
+            .navigationTitle("Customer Survey")
+        }
+    }
+}
+
+struct SurveyFormFields: View {
+    @State private var customerName = ""
+    @State private var emailAddress = ""
+    @State private var satisfactionRating: Double = 3
+    @State private var feedbackText = ""
+    @State private var wouldRecommend = false
+
+    var body: some View {
+        Form {
+            Section("Contact Information") {
+                TextField("Name", text: $customerName)
+                TextField("Email", text: $emailAddress)
+                    .textContentType(.emailAddress)
+                    .keyboardType(.emailAddress)
+            }
+
+            Section("Feedback") {
+                VStack(alignment: .leading) {
+                    Text("Satisfaction: \(Int(satisfactionRating))/5")
+                    Slider(value: $satisfactionRating, in: 1...5, step: 1)
+                }
+
+                TextField("Comments", text: $feedbackText, axis: .vertical)
+                    .lineLimit(3...6)
+
+                Toggle("Would recommend to others", isOn: $wouldRecommend)
+            }
+        }
+    }
+}
+
+#Preview {
+    SurveyFormContainer()
+}
+```
+
+### Example 2: Identity-Based List Optimization
+
+```swift
+import SwiftUI
+
+struct InventoryRecord: Identifiable {
+    let id = UUID()
+    let sku: String
+    let quantity: Int
+
+    static func randomBatch(count: Int) -> [InventoryRecord] {
+        (0..<count).map { _ in
+            InventoryRecord(
+                sku: String(format: "SKU-%06d", Int.random(in: 100000...999999)),
+                quantity: Int.random(in: 1...500)
+            )
+        }
+    }
+}
+
+struct InventoryListView: View {
+    @State private var listGeneration = 0
+    @State private var records = InventoryRecord.randomBatch(count: 500)
+    @State private var useOptimizedMode = true
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                listContent
+
+                controlPanel
+            }
+            .navigationTitle("Inventory (\(records.count) items)")
+        }
+    }
+
+    @ViewBuilder
+    private var listContent: some View {
+        if useOptimizedMode {
+            List(records) { record in
+                InventoryRowView(record: record)
+            }
+            .id(listGeneration)
+        } else {
+            List(records) { record in
+                InventoryRowView(record: record)
+            }
+        }
+    }
+
+    private var controlPanel: some View {
+        VStack(spacing: 12) {
+            Toggle("Optimized Mode (.id)", isOn: $useOptimizedMode)
+
+            HStack(spacing: 16) {
+                Button("Shuffle") {
+                    let start = Date()
+                    records.shuffle()
+                    if useOptimizedMode {
+                        listGeneration += 1
+                    }
+                    let elapsed = Date().timeIntervalSince(start) * 1000
+                    print("Shuffle completed in \(String(format: "%.1f", elapsed))ms")
+                }
+                .buttonStyle(.bordered)
+
+                Button("Regenerate") {
+                    records = InventoryRecord.randomBatch(count: 500)
+                    if useOptimizedMode {
+                        listGeneration += 1
+                    }
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding()
+        .background(.bar)
+    }
+}
+
+struct InventoryRowView: View {
+    let record: InventoryRecord
+
+    var body: some View {
+        HStack {
+            Text(record.sku)
+                .font(.system(.body, design: .monospaced))
+
+            Spacer()
+
+            Text("\(record.quantity) units")
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+#Preview {
+    InventoryListView()
+}
+```
+
+### Example 3: Custom Equality with EquatableView
+
+```swift
+import SwiftUI
+
+struct BatteryLevelIndicator: View, Equatable {
+    let chargePercentage: Int
+
+    private var levelCategory: String {
+        switch chargePercentage {
+        case 0..<20: return "Critical"
+        case 20..<50: return "Low"
+        case 50..<80: return "Good"
+        default: return "Full"
+        }
+    }
+
+    private var indicatorColor: Color {
+        switch chargePercentage {
+        case 0..<20: return .red
+        case 20..<50: return .orange
+        case 50..<80: return .yellow
+        default: return .green
+        }
+    }
+
+    private var iconName: String {
+        switch chargePercentage {
+        case 0..<20: return "battery.0percent"
+        case 20..<50: return "battery.25percent"
+        case 50..<80: return "battery.50percent"
+        default: return "battery.100percent"
+        }
+    }
+
+    var body: some View {
+        let _ = print("BatteryLevelIndicator body executed for \(chargePercentage)%")
+
+        return VStack(spacing: 8) {
+            Image(systemName: iconName)
+                .font(.system(size: 48))
+                .foregroundStyle(indicatorColor)
+
+            Text(levelCategory)
+                .font(.headline)
+
+            Text("\(chargePercentage)%")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding()
+        .background(
+            RoundedRectangle(cornerRadius: 12)
+                .fill(indicatorColor.opacity(0.15))
+        )
+    }
+
+    static func == (lhs: BatteryLevelIndicator, rhs: BatteryLevelIndicator) -> Bool {
+        lhs.levelCategory == rhs.levelCategory
+    }
+}
+
+struct BatteryMonitorView: View {
+    @State private var batteryLevel: Double = 75
+
+    var body: some View {
+        VStack(spacing: 32) {
+            Text("Without .equatable()")
+                .font(.subheadline)
+
+            BatteryLevelIndicator(chargePercentage: Int(batteryLevel))
+
+            Divider()
+
+            Text("With .equatable()")
+                .font(.subheadline)
+
+            BatteryLevelIndicator(chargePercentage: Int(batteryLevel))
+                .equatable()
+
+            Divider()
+
+            VStack {
+                Slider(value: $batteryLevel, in: 0...100, step: 1)
+                Text("Adjust slider within same category—observe console output")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal)
+        }
+        .padding()
+    }
+}
+
+#Preview {
+    BatteryMonitorView()
+}
+```
+
+### Example 4: Binding Comparison Demonstration
 
 ```swift
 import SwiftUI
@@ -875,7 +1145,7 @@ struct BindingComparisonDemo: View {
         TabView {
             KeyPathBindingExample()
                 .tabItem { Label("KeyPath", systemImage: "link") }
-            
+
             ClosureBindingExample()
                 .tabItem { Label("Closure", systemImage: "function") }
         }
@@ -885,16 +1155,16 @@ struct BindingComparisonDemo: View {
 struct KeyPathBindingExample: View {
     @State private var primaryToggle = false
     @State private var secondaryToggle = false
-    
+
     var body: some View {
         VStack(spacing: 20) {
             Text("KeyPath Binding")
                 .font(.headline)
-            
+
             Toggle("Primary", isOn: $primaryToggle)
-            
+
             ChildToggleView(isActive: $secondaryToggle)
-            
+
             Text("Toggle Primary—Child should NOT recompute")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -906,21 +1176,21 @@ struct KeyPathBindingExample: View {
 struct ClosureBindingExample: View {
     @State private var primaryToggle = false
     @State private var secondaryToggle = false
-    
+
     var body: some View {
         VStack(spacing: 20) {
             Text("Closure Binding")
                 .font(.headline)
-            
+
             Toggle("Primary", isOn: $primaryToggle)
-            
+
             ChildToggleView(
                 isActive: Binding(
                     get: { secondaryToggle },
                     set: { secondaryToggle = $0 }
                 )
             )
-            
+
             Text("Toggle Primary—Child WILL recompute")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -931,10 +1201,10 @@ struct ClosureBindingExample: View {
 
 struct ChildToggleView: View {
     @Binding var isActive: Bool
-    
+
     var body: some View {
         let _ = print("ChildToggleView body executed")
-        
+
         return Toggle("Secondary (Child)", isOn: $isActive)
             .tint(.orange)
     }
@@ -945,14 +1215,14 @@ struct ChildToggleView: View {
 }
 ```
 
-### Example 2: Set Membership Binding
+### Example 5: Set Membership Binding
 
 ```swift
 import SwiftUI
 
 enum Topping: String, CaseIterable, Identifiable {
     case pepperoni, mushrooms, onions, sausage, olives, peppers
-    
+
     var id: String { rawValue }
     var displayName: String { rawValue.capitalized }
 }
@@ -972,7 +1242,7 @@ extension Set {
 
 struct PizzaCustomizationView: View {
     @State private var selectedToppings: Set<Topping> = [.pepperoni, .mushrooms]
-    
+
     var body: some View {
         NavigationStack {
             List {
@@ -984,7 +1254,7 @@ struct PizzaCustomizationView: View {
                         )
                     }
                 }
-                
+
                 Section("Summary") {
                     if selectedToppings.isEmpty {
                         Text("No toppings selected")
@@ -1001,273 +1271,5 @@ struct PizzaCustomizationView: View {
 
 #Preview {
     PizzaCustomizationView()
-}
-```
-
-### Example 3: Custom Equality with EquatableView
-
-```swift
-import SwiftUI
-
-struct BatteryLevelIndicator: View, Equatable {
-    let chargePercentage: Int
-    
-    private var levelCategory: String {
-        switch chargePercentage {
-        case 0..<20: return "Critical"
-        case 20..<50: return "Low"
-        case 50..<80: return "Good"
-        default: return "Full"
-        }
-    }
-    
-    private var indicatorColor: Color {
-        switch chargePercentage {
-        case 0..<20: return .red
-        case 20..<50: return .orange
-        case 50..<80: return .yellow
-        default: return .green
-        }
-    }
-    
-    private var iconName: String {
-        switch chargePercentage {
-        case 0..<20: return "battery.0percent"
-        case 20..<50: return "battery.25percent"
-        case 50..<80: return "battery.50percent"
-        default: return "battery.100percent"
-        }
-    }
-    
-    var body: some View {
-        let _ = print("BatteryLevelIndicator body executed for \(chargePercentage)%")
-        
-        return VStack(spacing: 8) {
-            Image(systemName: iconName)
-                .font(.system(size: 48))
-                .foregroundStyle(indicatorColor)
-            
-            Text(levelCategory)
-                .font(.headline)
-            
-            Text("\(chargePercentage)%")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .padding()
-        .background(
-            RoundedRectangle(cornerRadius: 12)
-                .fill(indicatorColor.opacity(0.15))
-        )
-    }
-    
-    static func == (lhs: BatteryLevelIndicator, rhs: BatteryLevelIndicator) -> Bool {
-        lhs.levelCategory == rhs.levelCategory
-    }
-}
-
-struct BatteryMonitorView: View {
-    @State private var batteryLevel: Double = 75
-    
-    var body: some View {
-        VStack(spacing: 32) {
-            Text("Without .equatable()")
-                .font(.subheadline)
-            
-            BatteryLevelIndicator(chargePercentage: Int(batteryLevel))
-            
-            Divider()
-            
-            Text("With .equatable()")
-                .font(.subheadline)
-            
-            BatteryLevelIndicator(chargePercentage: Int(batteryLevel))
-                .equatable()
-            
-            Divider()
-            
-            VStack {
-                Slider(value: $batteryLevel, in: 0...100, step: 1)
-                Text("Adjust slider within same category—observe console output")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal)
-        }
-        .padding()
-    }
-}
-
-#Preview {
-    BatteryMonitorView()
-}
-```
-
-### Example 4: Identity-Based State Reset
-
-```swift
-import SwiftUI
-
-struct SurveyFormContainer: View {
-    @State private var formGeneration = 0
-    
-    var body: some View {
-        NavigationStack {
-            VStack {
-                SurveyFormFields()
-                    .id(formGeneration)
-                
-                HStack(spacing: 16) {
-                    Button("Clear Form") {
-                        formGeneration += 1
-                    }
-                    .buttonStyle(.bordered)
-                    
-                    Button("Submit") {
-                        // Handle submission
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-                .padding()
-            }
-            .navigationTitle("Customer Survey")
-        }
-    }
-}
-
-struct SurveyFormFields: View {
-    @State private var customerName = ""
-    @State private var emailAddress = ""
-    @State private var satisfactionRating: Double = 3
-    @State private var feedbackText = ""
-    @State private var wouldRecommend = false
-    
-    var body: some View {
-        Form {
-            Section("Contact Information") {
-                TextField("Name", text: $customerName)
-                TextField("Email", text: $emailAddress)
-                    .textContentType(.emailAddress)
-                    .keyboardType(.emailAddress)
-            }
-            
-            Section("Feedback") {
-                VStack(alignment: .leading) {
-                    Text("Satisfaction: \(Int(satisfactionRating))/5")
-                    Slider(value: $satisfactionRating, in: 1...5, step: 1)
-                }
-                
-                TextField("Comments", text: $feedbackText, axis: .vertical)
-                    .lineLimit(3...6)
-                
-                Toggle("Would recommend to others", isOn: $wouldRecommend)
-            }
-        }
-    }
-}
-
-#Preview {
-    SurveyFormContainer()
-}
-```
-
-### Example 5: Identity-Based List Optimization
-
-```swift
-import SwiftUI
-
-struct InventoryRecord: Identifiable {
-    let id = UUID()
-    let sku: String
-    let quantity: Int
-    
-    static func randomBatch(count: Int) -> [InventoryRecord] {
-        (0..<count).map { _ in
-            InventoryRecord(
-                sku: String(format: "SKU-%06d", Int.random(in: 100000...999999)),
-                quantity: Int.random(in: 1...500)
-            )
-        }
-    }
-}
-
-struct InventoryListView: View {
-    @State private var listGeneration = 0
-    @State private var records = InventoryRecord.randomBatch(count: 500)
-    @State private var useOptimizedMode = true
-    
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                listContent
-                
-                controlPanel
-            }
-            .navigationTitle("Inventory (\(records.count) items)")
-        }
-    }
-    
-    @ViewBuilder
-    private var listContent: some View {
-        if useOptimizedMode {
-            List(records) { record in
-                InventoryRowView(record: record)
-            }
-            .id(listGeneration)
-        } else {
-            List(records) { record in
-                InventoryRowView(record: record)
-            }
-        }
-    }
-    
-    private var controlPanel: some View {
-        VStack(spacing: 12) {
-            Toggle("Optimized Mode (.id)", isOn: $useOptimizedMode)
-            
-            HStack(spacing: 16) {
-                Button("Shuffle") {
-                    let start = Date()
-                    records.shuffle()
-                    if useOptimizedMode {
-                        listGeneration += 1
-                    }
-                    let elapsed = Date().timeIntervalSince(start) * 1000
-                    print("Shuffle completed in \(String(format: "%.1f", elapsed))ms")
-                }
-                .buttonStyle(.bordered)
-                
-                Button("Regenerate") {
-                    records = InventoryRecord.randomBatch(count: 500)
-                    if useOptimizedMode {
-                        listGeneration += 1
-                    }
-                }
-                .buttonStyle(.bordered)
-            }
-        }
-        .padding()
-        .background(.bar)
-    }
-}
-
-struct InventoryRowView: View {
-    let record: InventoryRecord
-    
-    var body: some View {
-        HStack {
-            Text(record.sku)
-                .font(.system(.body, design: .monospaced))
-            
-            Spacer()
-            
-            Text("\(record.quantity) units")
-                .foregroundStyle(.secondary)
-        }
-    }
-}
-
-#Preview {
-    InventoryListView()
 }
 ```
