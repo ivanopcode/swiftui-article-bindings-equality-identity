@@ -207,6 +207,8 @@ The **Synthesized Binding** approach produces approximately **42% more layout op
 
 These measurements underscore a fundamental principle: the choice of binding construction mechanism has measurable performance implications that scale with view complexity. The decision to use `Binding(get:set:)` should consider the trade-offs: profile with Instruments, then evaluate whether the logic introduced is easily testable and maintainable.
 
+Beyond binding construction, SwiftUI provides additional mechanisms for controlling invalidation. The next section explores subscript-based bindings—a technique that preserves key path semantics while enabling type transformations that closures cannot efficiently express.
+
 ---
 
 ## Part II: Preserving Efficiency Through Subscript-Based Bindings
@@ -405,6 +407,8 @@ The terminal `[]` subscript unwraps the final `Binding<BindingTransform<T>>` to 
 
 The purpose of this component is to preserve hashability of mappings so that SwiftUI's diffing system can detect derived changes. You can define subscripts and properties for mappings on your types directly, but doing so leads to namespace pollution. For generic reusable transformations, this namespace utility keeps your types cleaner while maintaining the performance characteristics of key path-based bindings.
 
+While binding construction governs how data flows into views, the views themselves can participate in equality checking. The next section examines how SwiftUI compares view instances and how custom equality implementations can prevent unnecessary body recomputation.
+
 ---
 
 ## Part III: View Equality and Body Computation
@@ -514,6 +518,8 @@ Given the conditional nature of SwiftUI's equality checking, a conservative appr
 
 4. **Performance considerations cut both ways.** Custom equality checks introduce function call overhead. For simple views with trivially comparable properties, the framework's direct comparison may outperform a custom implementation.
 
+Where equality determines whether a view has *changed*, identity determines whether a view is *the same entity* across time. The next section explores the `.id()` modifier and how explicit identity management enables state reset, transition triggering, and collection optimization.
+
 ---
 
 ## Part IV: View Identity and the .id() Modifier
@@ -617,6 +623,8 @@ struct RandomColorBadge: View {
 Each tap triggers an animated transition: the existing badge scales down and fades out while a new badge (with a randomly selected color) scales up and fades in. The identity change transforms what would otherwise be a simple property update into a complete view replacement with accompanying transitions.
 
 ### Collection Performance Optimization
+
+*Note: The following optimization represents an emergent application of the identity mechanism rather than its fundamental purpose. While `.id()` was designed primarily for state management and transition control, its ability to bypass diffing algorithms provides a useful—if somewhat incidental—performance tool.*
 
 A particularly impactful application of `.id()` addresses performance degradation in large collections. When the backing array of a `List` undergoes modification, SwiftUI attempts to diff the before and after states, identifying which rows moved, were inserted, or were deleted. This diffing enables smooth animated transitions but imposes computational overhead that scales poorly with collection size.
 
