@@ -1,4 +1,4 @@
-# SwiftUI Bindings, Equality, and Identity
+# SwiftUI Identity, Equality, and Bindings: A Guide to View Invalidation
 
 ## A Comprehensive Treatment of View Invalidation Mechanics
 
