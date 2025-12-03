@@ -4,6 +4,36 @@
 
 ---
 
+## Table of Contents
+
+- [Introduction](#introduction)
+- [Part I: View Identity and the .id() Modifier](#part-i-view-identity-and-the-id-modifier)
+  - [Understanding View Identity](#understanding-view-identity)
+  - [State Reset Through Identity Change](#state-reset-through-identity-change)
+  - [Triggering Transitions](#triggering-transitions)
+  - [Collection Performance Optimization](#collection-performance-optimization)
+- [Part II: View Equality and Body Computation](#part-ii-view-equality-and-body-computation)
+  - [The View Comparison Strategy](#the-view-comparison-strategy)
+  - [The Plain Old Data Exception](#the-plain-old-data-exception)
+  - [Enforcing Custom Equality with EquatableView](#enforcing-custom-equality-with-equatableview)
+  - [Practical Guidelines for View Equality](#practical-guidelines-for-view-equality)
+- [Part III: The Binding Abstraction](#part-iii-the-binding-abstraction)
+  - [Bindings and the Property Wrapper System](#bindings-and-the-property-wrapper-system)
+  - [The Perils of Manual Binding Construction](#the-perils-of-manual-binding-construction)
+  - [Quantifying the Performance Impact](#quantifying-the-performance-impact)
+- [Part IV: Preserving Efficiency Through Subscript-Based Bindings](#part-iv-preserving-efficiency-through-subscript-based-bindings)
+  - [The Subscript Key Path Mechanism](#the-subscript-key-path-mechanism)
+  - [Compiler Distinctions Between Subscripts and Methods](#compiler-distinctions-between-subscripts-and-methods)
+  - [The BindingTransform Pattern](#the-bindingtransform-pattern)
+- [Conclusion](#conclusion)
+- [References](#references)
+- [Acknowledgments](#acknowledgments)
+- [Appendix A: Complete BindingTransform Implementation](#appendix-a-complete-bindingtransform-implementation)
+- [Appendix B: Set Membership Binding Extension](#appendix-b-set-membership-binding-extension)
+- [Appendix C: Complete Compilable Examples](#appendix-c-complete-compilable-examples)
+
+---
+
 ## Introduction
 
 SwiftUI's declarative paradigm fundamentally transforms how developers reason about user interface construction. Rather than imperatively manipulating view hierarchies, we describe the desired state, and the framework reconciles the differences. This reconciliation process—often referred to as *diffing*—determines which portions of the view tree require recomputation via the *Attribute Graph*.
