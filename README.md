@@ -478,7 +478,7 @@ struct ActionConfirmationView_ViewModel: View {
 }
 ```
 
-Measurements across these strategies reveal instructive patterns:
+Measurements conducted by Jacob Van Order using SwiftUI's Instruments template reveal instructive patterns:
 
 | Strategy | Total Layouts | Duration (μs) | View-Specific Layouts |
 |----------|---------------|---------------|----------------------|
@@ -711,12 +711,33 @@ As SwiftUI continues to evolve, the underlying principles governing invalidation
 ## References
 
 1.  **Eidhof, C.** (2025). "Not all Bindings are created equal." *objc.io*.
+    First documented the performance distinction between key path bindings and `Binding(get:set:)`, establishing that closure-based bindings cause unnecessary view invalidations.
+
 2.  **Van Order, J.** (2025). "SwiftUI Bindings: Digging a Little Deeper." *Personal Blog*.
+    Provided empirical measurements comparing binding strategies using SwiftUI's Instruments template; the performance table in Part III derives from this work.
+
 3.  **Apple Inc.** "Managing model data in your app." *SwiftUI Documentation*.
+
 4.  **Krouk, M.** "KeyPathMapper Implementation." *Gist: d3af19494489d60d96c72a82cd843083*.
+    Originated the namespace wrapper pattern for preserving key path semantics in binding transformations; the `BindingTransform` type presented in Part IV and Appendix A adapts this approach.
+
 5.  **Fckn Coding.** "SwiftUI Bindings & SE-0479." *Telegram Channel & Blog*.
+    Identified that Swift supports key path conversion for subscripts despite SE-0479's deferral, and provided technical analysis of compiler-level distinctions between subscripts and methods.
+
 6.  **Swift Evolution.** "SE-0479: Method and Initializer Key Paths."
-7.  **SwiftUI engineering insights** shared via social media regarding view comparison behavior and the attribute graph.
+
+7.  **Cavallo, J.** "The Mystery Behind View Equality." *SwiftUI Lab*.
+    Documented the POD exception behavior and the necessity of `EquatableView` to enforce custom equality implementations.
+
+8.  **Cavallo, J.** "id(_): Identifying SwiftUI Views." *SwiftUI Lab*.
+    Explored practical applications of the `.id()` modifier including state reset, transition triggering, and List performance optimization.
+
+9.  **Harper, J.** via social media.
+    Provided authoritative clarification on SwiftUI's view comparison strategy, including POD detection via `_isPOD()` and the attribute graph's field-by-field comparison behavior.
+
+## Acknowledgments
+
+This treatment synthesizes and extends insights from the SwiftUI community. The core observation that `Binding(get:set:)` defeats SwiftUI's comparison machinery originates with Chris Eidhof. The subscript-based solution and its compiler-level explanation emerged from discussions in the Fckn Coding community. The `BindingTransform` pattern adapts Maxim Krouk's `KeyPathMapper` design. Performance measurement methodology follows Jacob Van Order's approach. Understanding of SwiftUI's internal comparison behavior draws on explanations shared by John Harper of Apple's SwiftUI team.
 
 ---
 
